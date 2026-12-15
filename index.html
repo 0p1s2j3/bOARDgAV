@@ -2645,6 +2645,7 @@
         targetId,
         targetRole,
         hitMerlin,
+        isMerlin: hitMerlin,
         winner: hitMerlin ? "EVIL" : "GOOD",
         winReason: hitMerlin
           ? `어쌔신이 멀린(${targetNick})을 정확히 암살해 악한 세력이 역전 승리했습니다!`
@@ -2888,6 +2889,9 @@
       unsubscribe: null,
       hostTransitionLockKey: null,
       hostAutoAdvanceTimeout: null,
+      _autoRetryAt: {},
+      _conditionKey: "",
+      _conditionSince: 0,
       timerInterval: null,
       cinematicTimers: [],
       _cinematicToken: 0,
@@ -2942,6 +2946,8 @@
         clearTimeout(appState.hostAutoAdvanceTimeout);
         appState.hostAutoAdvanceTimeout = null;
       }
+      appState._conditionKey = "";
+      appState._conditionSince = 0;
     }
 
     function saveActiveSession(roomCode, nickname) {
@@ -3235,6 +3241,7 @@
       closeAvalonCinematic();
       appState.localUi.lastQuestCineKey = "";
       appState.localUi.lastGameOverCineKey = "";
+      appState._autoRetryAt = {};
       appState.roomCode = null;
       appState.room = null;
       appState.renderedSignature = "";
@@ -3261,80 +3268,159 @@
       leaveRoomClientOnly();
     }
 
-    async function tryHostTransition(room, expectedPhase, updater) {
-      if (!room || room.hostId !== appState.myId) return;
-      const lockKey = `${room.roomCode}:${room.round}:${room.questRound}:${room.rejectCount}:${expectedPhase}`;
-      if (appState.hostTransitionLockKey === lockKey) return;
+    async function tryRoomTransition(room, expectedPhase, subKey, updater, opts = {}) {
+      if (!room || !(room.playerOrder || []).includes(appState.myId)) return false;
+      const lockKey = `${room.roomCode}:${room.round}:${room.questRound}:${room.rejectCount}:${expectedPhase}:${subKey}`;
+      if (appState.hostTransitionLockKey === lockKey) return false;
+      if (opts.silent && Date.now() < (appState._autoRetryAt?.[lockKey] || 0)) return false;
       appState.hostTransitionLockKey = lockKey;
+      let committed = false;
       try {
-        await getActiveAdapter().runRoomTransaction(room.roomCode, (cur) => {
+        committed = await getActiveAdapter().runRoomTransaction(room.roomCode, (cur) => {
           if (!cur || cur.round !== room.round || cur.phase !== expectedPhase) return null;
           return updater(cur);
         });
       } catch (err) {
-        showToast("상태 전환 오류: " + (err?.message || "오류"), true);
+        if (opts.silent) {
+          if (!appState._autoRetryAt) appState._autoRetryAt = {};
+          appState._autoRetryAt[lockKey] = Date.now() + 1200;
+        } else {
+          showToast("상태 전환 오류: " + (err?.message || "오류"), true);
+        }
       } finally {
         if (appState.hostTransitionLockKey === lockKey) appState.hostTransitionLockKey = null;
       }
+      return committed;
+    }
+
+    async function tryHostTransition(room, expectedPhase, updater) {
+      if (!room || room.hostId !== appState.myId) return false;
+      return tryRoomTransition(room, expectedPhase, "host", updater, { silent: false });
     }
 
     function maybeRunHostSideEffects(room) {
-      if (!room || room.hostId !== appState.myId) return;
-      const order = room.playerOrder || [];
-      if (order.length === 0) return;
+      const order = room?.playerOrder || [];
+      if (!room || order.length === 0 || !order.includes(appState.myId)) return;
+
+      const now = Date.now();
+      const isHost = room.hostId === appState.myId;
+      const seatIdx = Math.max(0, order.indexOf(appState.myId));
+      const failoverMs = isHost ? 0 : (1400 + seatIdx * 650);
+      const conditionReady = (condKey) => {
+        if (appState._conditionKey !== condKey) {
+          appState._conditionKey = condKey;
+          appState._conditionSince = now;
+        }
+        return now - appState._conditionSince >= failoverMs;
+      };
 
       if (room.phase === "NIGHT_VISION") {
         if (order.every((id) => room.visionReady?.[id] === true)) {
-          tryHostTransition(room, "NIGHT_VISION", (cur) => {
-            if (!cur.playerOrder.every((id) => cur.visionReady?.[id] === true)) return null;
-            cur.phase = "PROPOSE_TEAM";
-            cur.proposedTeam = [];
+          if (conditionReady(`NV:${room.roomCode}:${room.round}`)) {
+            tryRoomTransition(room, "NIGHT_VISION", "vision-done", (cur) => {
+              if (!cur.playerOrder.every((id) => cur.visionReady?.[id] === true)) return null;
+              cur.phase = "PROPOSE_TEAM";
+              cur.proposedTeam = [];
+              cur.teamVotes = {};
+              cur.voteOutcome = null;
+              applyPhaseTimer(cur, "PROPOSE_TEAM");
+              return cur;
+            }, { silent: true });
+          }
+        } else {
+          appState._conditionKey = "";
+          appState._conditionSince = 0;
+        }
+      } else if (room.phase === "PROPOSE_TEAM") {
+        const info = computeTimerRemaining(room, now);
+        if (info.active && !info.paused && typeof room.phaseEndsAt === "number" && now >= room.phaseEndsAt + failoverMs) {
+          tryRoomTransition(room, "PROPOSE_TEAM", "propose-timeout", (cur) => {
+            if (cur.timerPaused) return null;
+            const recheck = computeTimerRemaining(cur, Date.now());
+            if (!recheck.active || recheck.remainingMs > 0) return null;
+            const curOrder = cur.playerOrder || [];
+            if (curOrder.length === 0) return null;
+            const needed = getQuestSize(curOrder.length, cur.questRound);
+            const autoTeam = [];
+            for (let k = 0; k < Math.min(needed, curOrder.length); k++) {
+              autoTeam.push(curOrder[((Number(cur.leaderIndex) || 0) + k) % curOrder.length]);
+            }
+            cur.proposedTeam = autoTeam;
             cur.teamVotes = {};
             cur.voteOutcome = null;
-            applyPhaseTimer(cur, "PROPOSE_TEAM");
+            cur.phase = "VOTE_TEAM";
+            applyPhaseTimer(cur, "VOTE_TEAM");
             return cur;
-          });
+          }, { silent: true });
         }
       } else if (room.phase === "VOTE_TEAM" && !room.voteOutcome) {
-        if (order.every((id) => room.teamVotes?.[id] === "approve" || room.teamVotes?.[id] === "reject")) {
-          tryHostTransition(room, "VOTE_TEAM", (cur) => {
-            if (cur.voteOutcome) return null;
-            if (!cur.playerOrder.every((id) => cur.teamVotes?.[id])) return null;
-            const out = evaluateTeamVote(cur);
-            cur.voteOutcome = out;
-            cur.voteHistory = [...(cur.voteHistory || []), out];
-            applyPhaseTimer(cur, "VOTE_OUTCOME");
-            return cur;
-          });
+        const allVoted = order.every((id) => room.teamVotes?.[id] === "approve" || room.teamVotes?.[id] === "reject");
+        if (allVoted) {
+          if (conditionReady(`VE:${room.roomCode}:${room.round}:${room.questRound}:${room.rejectCount}`)) {
+            tryRoomTransition(room, "VOTE_TEAM", "vote-eval", (cur) => {
+              if (cur.voteOutcome) return null;
+              if (!cur.playerOrder.every((id) => cur.teamVotes?.[id] === "approve" || cur.teamVotes?.[id] === "reject")) return null;
+              const out = evaluateTeamVote(cur);
+              const ts = Date.now();
+              out.outcomeAt = ts;
+              out.autoAdvanceAt = ts + 4000;
+              cur.voteOutcome = out;
+              cur.voteHistory = [...(cur.voteHistory || []), out];
+              applyPhaseTimer(cur, "VOTE_OUTCOME");
+              return cur;
+            }, { silent: true });
+          }
+        } else {
+          appState._conditionKey = "";
+          appState._conditionSince = 0;
+          const info = computeTimerRemaining(room, now);
+          if (info.active && !info.paused && typeof room.phaseEndsAt === "number" && now >= room.phaseEndsAt + failoverMs) {
+            tryRoomTransition(room, "VOTE_TEAM", "vote-timeout", (cur) => {
+              if (cur.voteOutcome || cur.timerPaused) return null;
+              const recheck = computeTimerRemaining(cur, Date.now());
+              if (!recheck.active || recheck.remainingMs > 0) return null;
+              cur.teamVotes = fillTimedOutVotes(cur.playerOrder, cur.teamVotes);
+              const out = evaluateTeamVote(cur);
+              const ts = Date.now();
+              out.outcomeAt = ts;
+              out.autoAdvanceAt = ts + 4000;
+              cur.voteOutcome = out;
+              cur.voteHistory = [...(cur.voteHistory || []), out];
+              applyPhaseTimer(cur, "VOTE_OUTCOME");
+              return cur;
+            }, { silent: true });
+          }
         }
       } else if (room.phase === "VOTE_TEAM" && room.voteOutcome) {
-        if (!appState.hostAutoAdvanceTimeout) {
-          appState.hostAutoAdvanceTimeout = setTimeout(() => {
-            appState.hostAutoAdvanceTimeout = null;
-            if (appState.room && appState.room.phase === "VOTE_TEAM" && appState.room.voteOutcome) {
-              hostAdvanceFromVote();
-            }
-          }, 3600);
+        const advAt = Number(room.voteOutcome.autoAdvanceAt) || ((Number(room.updatedAt) || now) + 4000);
+        if (now >= advAt + failoverMs) {
+          hostAdvanceFromVote({ silent: true });
         }
       } else if (room.phase === "RUN_QUEST" && !room.questOutcome) {
         const team = room.proposedTeam || [];
-        if (team.length > 0 && team.every((id) => room.questCards?.[id] === "success" || room.questCards?.[id] === "fail")) {
-          tryHostTransition(room, "RUN_QUEST", (cur) => {
-            if (cur.questOutcome) return null;
-            const t = cur.proposedTeam || [];
-            if (!t.every((id) => cur.questCards?.[id])) return null;
-            cur.questOutcome = evaluateQuestRun(cur);
-            return cur;
-          });
+        const allQuestDone = team.length > 0 && team.every((id) => room.questCards?.[id] === "success" || room.questCards?.[id] === "fail");
+        if (allQuestDone) {
+          if (conditionReady(`QE:${room.roomCode}:${room.round}:${room.questRound}`)) {
+            tryRoomTransition(room, "RUN_QUEST", "quest-eval", (cur) => {
+              if (cur.questOutcome) return null;
+              const t = cur.proposedTeam || [];
+              if (!t.every((id) => cur.questCards?.[id] === "success" || cur.questCards?.[id] === "fail")) return null;
+              const out = evaluateQuestRun(cur);
+              const ts = Date.now();
+              out.outcomeAt = ts;
+              out.autoAdvanceAt = ts + 9000;
+              cur.questOutcome = out;
+              return cur;
+            }, { silent: true });
+          }
+        } else {
+          appState._conditionKey = "";
+          appState._conditionSince = 0;
         }
       } else if (room.phase === "RUN_QUEST" && room.questOutcome) {
-        if (!appState.hostAutoAdvanceTimeout) {
-          appState.hostAutoAdvanceTimeout = setTimeout(() => {
-            appState.hostAutoAdvanceTimeout = null;
-            if (appState.room && appState.room.phase === "RUN_QUEST" && appState.room.questOutcome) {
-              hostAdvanceFromQuest();
-            }
-          }, 12500);
+        const advAt = Number(room.questOutcome.autoAdvanceAt) || ((Number(room.updatedAt) || now) + 9000);
+        if (now >= advAt + failoverMs) {
+          hostAdvanceFromQuest({ silent: true });
         }
       }
     }
@@ -3388,24 +3474,8 @@
       appState.timerInterval = setInterval(() => {
         updateTimerDom();
         const room = appState.room;
-        if (!room || room.hostId !== appState.myId) return;
-        if (room.phase === "VOTE_TEAM" && !room.voteOutcome) {
-          const info = computeTimerRemaining(room, Date.now());
-          if (info.active && !info.paused && info.remainingMs === 0) {
-            tryHostTransition(room, "VOTE_TEAM", (cur) => {
-              if (cur.voteOutcome || cur.timerPaused) return null;
-              const recheck = computeTimerRemaining(cur, Date.now());
-              if (!recheck.active || recheck.remainingMs > 0) return null;
-              cur.teamVotes = fillTimedOutVotes(cur.playerOrder, cur.teamVotes);
-              const out = evaluateTeamVote(cur);
-              cur.voteOutcome = out;
-              cur.voteHistory = [...(cur.voteHistory || []), out];
-              applyPhaseTimer(cur, "VOTE_OUTCOME");
-              return cur;
-            });
-          }
-        }
-      }, 250);
+        if (room) maybeRunHostSideEffects(room);
+      }, 300);
     }
 
     async function hostToggleRoleOption(roleKey) {
@@ -3557,7 +3627,11 @@
     async function submitVisionReady() {
       const room = appState.room;
       if (!room || room.phase !== "NIGHT_VISION") return;
-      await getActiveAdapter().updateRoomFields(room.roomCode, { [`visionReady.${appState.myId}`]: true });
+      try {
+        await getActiveAdapter().updateRoomFields(room.roomCode, { [`visionReady.${appState.myId}`]: true });
+      } catch (err) {
+        showToast("시야 확인 전송 오류: " + (err?.message || "다시 시도해주세요."), true);
+      }
     }
 
     async function submitProposedTeam() {
@@ -3568,29 +3642,38 @@
       const need = getQuestSize(room.playerOrder.length, room.questRound);
       const team = [...appState.localUi.proposeSelection];
       if (team.length !== need) { showToast(`${need}명을 정확히 선택해주세요.`, true); return; }
-      await getActiveAdapter().runRoomTransaction(room.roomCode, (cur) => {
-        if (!cur || cur.phase !== "PROPOSE_TEAM" || cur.playerOrder[cur.leaderIndex] !== appState.myId) return null;
-        cur.proposedTeam = team;
-        cur.teamVotes = {};
-        cur.voteOutcome = null;
-        cur.phase = "VOTE_TEAM";
-        applyPhaseTimer(cur, "VOTE_TEAM");
-        return cur;
-      });
+      try {
+        await getActiveAdapter().runRoomTransaction(room.roomCode, (cur) => {
+          if (!cur || cur.phase !== "PROPOSE_TEAM" || cur.playerOrder[cur.leaderIndex] !== appState.myId) return null;
+          cur.proposedTeam = team;
+          cur.teamVotes = {};
+          cur.voteOutcome = null;
+          cur.phase = "VOTE_TEAM";
+          applyPhaseTimer(cur, "VOTE_TEAM");
+          return cur;
+        });
+      } catch (err) {
+        showToast("원정대 확정 오류: " + (err?.message || "다시 시도해주세요."), true);
+      }
     }
 
     async function submitTeamVote(choice) {
       const room = appState.room;
       if (!room || room.phase !== "VOTE_TEAM" || room.voteOutcome) return;
       if (choice !== "approve" && choice !== "reject") return;
-      await getActiveAdapter().updateRoomFields(room.roomCode, { [`teamVotes.${appState.myId}`]: choice });
+      try {
+        await getActiveAdapter().updateRoomFields(room.roomCode, { [`teamVotes.${appState.myId}`]: choice });
+      } catch (err) {
+        showToast("투표 제출 오류: " + (err?.message || "다시 시도해주세요."), true);
+      }
     }
 
-    async function hostAdvanceFromVote() {
+    async function hostAdvanceFromVote(opts = {}) {
       const room = appState.room;
-      if (!room || room.hostId !== appState.myId || room.phase !== "VOTE_TEAM" || !room.voteOutcome) return;
+      if (!room || room.phase !== "VOTE_TEAM" || !room.voteOutcome) return;
+      if (!(room.playerOrder || []).includes(appState.myId)) return;
       clearAutoTimers();
-      await tryHostTransition(room, "VOTE_TEAM", (cur) => {
+      await tryRoomTransition(room, "VOTE_TEAM", "vote-advance", (cur) => {
         if (!cur.voteOutcome) return null;
         const out = cur.voteOutcome;
         cur.voteOutcome = null;
@@ -3617,7 +3700,7 @@
           applyPhaseTimer(cur, "PROPOSE_TEAM");
         }
         return cur;
-      });
+      }, { silent: !!(opts && opts.silent) });
     }
 
     async function submitQuestCard(choice) {
@@ -3630,17 +3713,22 @@
         showToast("선한 세력은 원정 성공만 제출할 수 있습니다.", true);
         return;
       }
-      await getActiveAdapter().updateRoomFields(room.roomCode, {
-        [`questCards.${appState.myId}`]: choice === "fail" ? "fail" : "success"
-      });
+      try {
+        await getActiveAdapter().updateRoomFields(room.roomCode, {
+          [`questCards.${appState.myId}`]: choice === "fail" ? "fail" : "success"
+        });
+      } catch (err) {
+        showToast("임무 카드 제출 오류: " + (err?.message || "다시 시도해주세요."), true);
+      }
     }
 
-    async function hostAdvanceFromQuest() {
+    async function hostAdvanceFromQuest(opts = {}) {
       const room = appState.room;
-      if (!room || room.hostId !== appState.myId || room.phase !== "RUN_QUEST" || !room.questOutcome) return;
+      if (!room || room.phase !== "RUN_QUEST" || !room.questOutcome) return;
+      if (!(room.playerOrder || []).includes(appState.myId)) return;
       clearAutoTimers();
       closeAvalonCinematic();
-      await tryHostTransition(room, "RUN_QUEST", (cur) => {
+      await tryRoomTransition(room, "RUN_QUEST", "quest-advance", (cur) => {
         if (!cur.questOutcome) return null;
         const out = cur.questOutcome;
         cur.questHistory = [
@@ -3678,7 +3766,7 @@
           applyPhaseTimer(cur, "PROPOSE_TEAM");
         }
         return cur;
-      });
+      }, { silent: !!(opts && opts.silent) });
     }
 
     async function submitAssassination() {
@@ -3686,23 +3774,27 @@
       const targetId = appState.localUi.assassinateTargetId;
       if (!room || room.phase !== "ASSASSINATE" || !targetId) return;
       if (room.roles?.[appState.myId] !== "assassin") return;
-      await getActiveAdapter().runRoomTransaction(room.roomCode, (cur) => {
-        if (!cur || cur.phase !== "ASSASSINATE" || cur.roles?.[appState.myId] !== "assassin") return null;
-        const res = evaluateAssassination(cur, targetId);
-        cur.assassinationResult = res;
-        cur.winner = res.winner;
-        cur.winReason = res.winReason;
-        cur.phase = "GAME_OVER";
-        applyPhaseTimer(cur, "GAME_OVER");
-        return cur;
-      });
+      try {
+        await getActiveAdapter().runRoomTransaction(room.roomCode, (cur) => {
+          if (!cur || cur.phase !== "ASSASSINATE" || cur.roles?.[appState.myId] !== "assassin") return null;
+          const res = evaluateAssassination(cur, targetId);
+          cur.assassinationResult = res;
+          cur.winner = res.winner;
+          cur.winReason = res.winReason;
+          cur.phase = "GAME_OVER";
+          applyPhaseTimer(cur, "GAME_OVER");
+          return cur;
+        });
+      } catch (err) {
+        showToast("암살 지목 처리 오류: " + (err?.message || "다시 시도해주세요."), true);
+      }
     }
 
-    async function hostPlayAgain() {
+    async function hostPlayAgain(opts = {}) {
       const room = appState.room;
-      if (!room || room.hostId !== appState.myId || room.phase !== "GAME_OVER") return;
+      if (!room || room.phase !== "GAME_OVER" || !(room.playerOrder || []).includes(appState.myId)) return;
       closeAvalonCinematic();
-      await tryHostTransition(room, "GAME_OVER", (cur) => {
+      await tryRoomTransition(room, "GAME_OVER", "play-again", (cur) => {
         cur.round = (Number(cur.round) || 1) + 1;
         cur.phase = "LOBBY";
         cur.timerSettings = normalizeTimerSettings(cur.timerSettings);
@@ -3725,7 +3817,7 @@
         cur.winner = null;
         cur.winReason = "";
         return cur;
-      });
+      }, { silent: !!(opts && opts.silent) });
     }
 
     async function sendChat(rawText) {
@@ -3798,12 +3890,10 @@
       }
 
       const needed = getQuestSize(order.length, room.questRound);
-      const readyCnt = order.filter((id) => room.visionReady?.[id] === true).length;
-      const votedCnt = order.filter((id) => !!room.teamVotes?.[id]).length;
       let statusLabel = "";
-      if (room.phase === "NIGHT_VISION") statusLabel = `밤 · 정체 및 시야 확인 (${readyCnt}/${order.length}명 완료)`;
+      if (room.phase === "NIGHT_VISION") statusLabel = `밤 · 정체 및 시야 확인 중`;
       else if (room.phase === "PROPOSE_TEAM") statusLabel = `라운드 ${room.questRound} / 5 - 원정대 선발 단계 (${needed}명 선택 필요)`;
-      else if (room.phase === "VOTE_TEAM") statusLabel = `라운드 ${room.questRound} / 5 - 원정대 찬반 투표 (${votedCnt}/${order.length}명)`;
+      else if (room.phase === "VOTE_TEAM") statusLabel = `라운드 ${room.questRound} / 5 - 원정대 찬반 투표 (비공개 동시 투표)`;
       else if (room.phase === "RUN_QUEST") statusLabel = `라운드 ${room.questRound} / 5 - 원정 임무 수행 (${(room.proposedTeam || []).length}명)`;
       else if (room.phase === "ASSASSINATE") statusLabel = `최후의 암살 - 어쌔신의 멀린 지목`;
       else if (room.phase === "GAME_OVER") statusLabel = `게임 종료 - ${room.winner === "GOOD" ? "선한 세력 승리" : "악한 세력 승리"}`;
@@ -4353,20 +4443,13 @@
       }
 
       let stateTag = "";
-      if (mode === "NIGHT_VISION") {
-        const ok = room.visionReady?.[pid] === true;
-        stateTag = `<span class="badge ${ok ? "badge-success" : "badge-muted"}" style="font-size:13px;padding:2px 8px;">${ok ? "✅ 확인" : "⏳ 대기"}</span>`;
-      } else if (mode === "VOTE_TEAM") {
+      if (mode === "VOTE_TEAM") {
         if (voteOut) {
           const v = voteOut.votes?.[pid];
           stateTag = `<span class="badge ${v === "approve" ? "badge-good" : "badge-evil"}" style="font-size:13px;padding:2px 8px;gap:3px;">${renderTokenSpriteHtml(v === "approve" ? "approve" : "reject", 15)}${v === "approve" ? "찬성" : "반대"}</span>`;
-        } else {
-          const vDone = !!room.teamVotes?.[pid];
-          stateTag = `<span class="badge ${vDone ? "badge-gold" : "badge-muted"}" style="font-size:13px;padding:2px 8px;">${vDone ? "🗳️ 제출" : "⏳ 투표"}</span>`;
         }
       } else if (mode === "RUN_QUEST" && proposed.includes(pid)) {
-        const qDone = !!room.questCards?.[pid];
-        stateTag = `<span class="badge ${qDone ? "badge-gold" : "badge-good"}" style="font-size:13px;padding:2px 8px;">${qDone ? "🃏 제출됨" : "⚔️ 원정 중"}</span>`;
+        stateTag = `<span class="badge badge-good" style="font-size:13px;padding:2px 8px;">⚔️ 원정 중</span>`;
       } else if (isAssTarget) {
         stateTag = `<span class="badge badge-evil" style="font-size:13px;padding:2px 8px;">🎯 암살 지목</span>`;
       }
@@ -4727,7 +4810,7 @@
         const btn = document.getElementById("btn-vision-ready");
         if (btn) {
           btn.disabled = iAmReady;
-          btn.textContent = iAmReady ? `✅ 확인 완료 (${readyCount}/${order.length})` : "✅ 확인 완료";
+          btn.textContent = iAmReady ? "✅ 확인 완료 · 전원 확인 시 시작" : "✅ 확인 완료";
         }
         return;
       }
@@ -4769,7 +4852,7 @@
           </div>
 
           <button type="button" class="btn btn-primary" id="btn-vision-ready" data-testid="btn-vision-ready" ${iAmReady ? "disabled" : ""}>
-            ${iAmReady ? `✅ 확인 완료 (${readyCount}/${order.length})` : "✅ 확인 완료"}
+            ${iAmReady ? "✅ 확인 완료 · 전원 확인 시 시작" : "✅ 확인 완료"}
           </button>
         </div>
       `;
@@ -4845,10 +4928,6 @@
         renderInGameSeatsAndMyCard(room, "VOTE_TEAM");
         updateGameRightSidebar(room);
         updateTimerDom();
-        const st = document.getElementById("vote-status-count");
-        if (st) st.textContent = `${votedCount} / ${order.length}명 완료`;
-        const wb = document.getElementById("vote-wait-btn");
-        if (wb) wb.textContent = `🗳️ 다른 기사 투표 대기 중 (${votedCount}/${order.length})`;
         return;
       }
       appState.renderedSignature = sig;
@@ -4871,14 +4950,12 @@
                   ${out.approved ? "✅ 원정대 구성 승인!" : `❌ 원정대 구성 부결! (${out.nextRejectCount}/5회)`}
                 </span>
               </div>
-              ${isHost
-                ? `<button type="button" class="btn btn-primary" id="btn-vote-advance" data-testid="btn-vote-advance" style="width:auto;min-width:160px;">다음 단계 ▶</button>`
-                : `<span class="badge badge-muted">⏳ 이동 중...</span>`}
+              <button type="button" class="btn btn-primary" id="btn-vote-advance" data-testid="btn-vote-advance" style="width:auto;min-width:160px;">다음 단계 ▶</button>
             </div>
           </div>
         `;
         updateTimerDom();
-        if (isHost) document.getElementById("btn-vote-advance").addEventListener("click", hostAdvanceFromVote);
+        document.getElementById("btn-vote-advance").addEventListener("click", () => hostAdvanceFromVote());
         return;
       }
 
@@ -4890,14 +4967,14 @@
             <div class="av-action-info">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <span style="font-size:15px;font-weight:900;color:#fff;">원정대 선발 완료: 원정대에 찬성하십니까?</span>
-                <span class="badge badge-gold" id="vote-status-count">${votedCount} / ${order.length}명 완료</span>
+                <span class="badge badge-gold" id="vote-status-count">🔒 비공개 동시 투표</span>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;">
                 ${proposed.map((id) => `<span class="badge badge-good">🛡️ ${escapeHtml(players[id]?.nickname || id)}</span>`).join("")}
               </div>
             </div>
             ${myVote
-              ? `<button type="button" class="btn btn-royal" id="vote-wait-btn" style="width:auto;min-width:220px;" disabled>🗳️ 다른 기사 투표 대기 중 (${votedCount}/${order.length})</button>`
+              ? `<button type="button" class="btn btn-royal" id="vote-wait-btn" style="width:auto;min-width:220px;" disabled>🔒 투표 완료 · 전원 제출 시 동시 공개</button>`
               : `<div class="av-action-btns">
                   <button type="button" class="btn btn-teal" id="btn-vote-approve" data-testid="btn-vote-approve" style="width:auto;min-width:118px;">
                     ${renderTokenSpriteHtml("approve", 26)} <span>찬성</span>
@@ -5048,9 +5125,7 @@
                 </span>
               </div>
               <div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;width:100%;">
-                ${isHost
-                  ? `<button type="button" class="btn btn-primary" id="btn-cinema-advance" style="width:auto;min-width:220px;min-height:48px;font-size:16px;">결과 반영 후 계속 ▶</button>`
-                  : `<span class="badge badge-muted" style="font-size:14.5px;padding:8px 16px;">⏳ 방장이 다음 단계를 진행합니다...</span>`}
+                <button type="button" class="btn btn-primary" id="btn-cinema-advance" style="width:auto;min-width:220px;min-height:48px;font-size:16px;">결과 반영 후 계속 ▶</button>
                 <button type="button" class="btn btn-royal" id="btn-cinema-close" style="width:auto;min-width:170px;min-height:48px;font-size:15.5px;">원탁 보드 보기</button>
               </div>
             </div>
@@ -5109,7 +5184,7 @@
         });
       }
       if (closeBtn) closeBtn.addEventListener("click", closeAvalonCinematic);
-      if (advBtn) advBtn.addEventListener("click", hostAdvanceFromQuest);
+      if (advBtn) advBtn.addEventListener("click", () => hostAdvanceFromQuest());
 
       (async () => {
         await sleepCinema(360);
@@ -5180,9 +5255,14 @@
       const players = room.players || {};
       const targetId = aRes.targetId;
       const targetNick = players[targetId]?.nickname || targetId;
-      const targetRole = room.roles?.[targetId] || "loyal_servant";
+      const targetRole = room.roles?.[targetId] || aRes.targetRole || "loyal_servant";
       const targetRoleDef = ROLES[targetRole] || ROLES.loyal_servant;
-      const isMerlin = !!aRes.isMerlin;
+      const isMerlin = Boolean(
+        aRes.hitMerlin === true ||
+        aRes.isMerlin === true ||
+        aRes.targetRole === "merlin" ||
+        targetRole === "merlin"
+      );
       const assassinId = aRes.assassinId;
       const assassinNick = players[assassinId]?.nickname || "어쌔신";
       const topic = getKoreanTopicParticle(targetNick);
@@ -5327,14 +5407,6 @@
       if (appState.renderedSignature === sig) {
         renderInGameSeatsAndMyCard(room, "RUN_QUEST");
         updateGameRightSidebar(room);
-        const st = document.getElementById("quest-progress-count");
-        if (st) st.textContent = `${doneCount} / ${team.length}명 제출`;
-        const wb = document.getElementById("quest-wait-btn");
-        if (wb) {
-          wb.textContent = !inTeam
-            ? `⏳ 원정대 임무 수행 대기 중 (${doneCount}/${team.length})`
-            : `✔️ 제출 완료 · 대원 대기 중 (${doneCount}/${team.length})`;
-        }
         return;
       }
       appState.renderedSignature = sig;
@@ -5365,15 +5437,13 @@
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
                 <button type="button" class="btn btn-royal" id="btn-replay-quest-cinema" data-testid="btn-replay-quest-cinema" style="width:auto;min-width:136px;">🎬 연출 다시 보기</button>
-                ${isHost
-                  ? `<button type="button" class="btn btn-primary" id="btn-quest-advance" data-testid="btn-quest-advance" style="width:auto;min-width:170px;">결과 반영 후 계속 ▶</button>`
-                  : `<span class="badge badge-muted">⏳ 다음 라운드 준비 중...</span>`}
+                <button type="button" class="btn btn-primary" id="btn-quest-advance" data-testid="btn-quest-advance" style="width:auto;min-width:170px;">결과 반영 후 계속 ▶</button>
               </div>
             </div>
           </div>
         `;
         document.getElementById("btn-replay-quest-cinema").addEventListener("click", () => startQuestOutcomeCinematic(room, out, true));
-        if (isHost) document.getElementById("btn-quest-advance").addEventListener("click", hostAdvanceFromQuest);
+        document.getElementById("btn-quest-advance").addEventListener("click", () => hostAdvanceFromQuest());
         startQuestOutcomeCinematic(room, out, false);
         return;
       }
@@ -5385,7 +5455,7 @@
             <div class="av-action-info">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <span style="font-size:15px;font-weight:900;color:#fff;">⚔️ ${room.questRound}라운드 원정 임무 수행</span>
-                <span class="badge badge-gold" id="quest-progress-count">${doneCount} / ${team.length}명 제출</span>
+                <span class="badge badge-gold" id="quest-progress-count">🔒 비공개 임무 수행 중</span>
               </div>
               <div style="font-size:13px;color:var(--text-muted);margin-top:4px;">
                 참가: ${team.map((id) => escapeHtml(players[id]?.nickname || id)).join(", ")}
@@ -5393,9 +5463,9 @@
               </div>
             </div>
             ${!inTeam
-              ? `<button type="button" class="btn btn-royal" id="quest-wait-btn" style="width:auto;min-width:220px;" disabled>⏳ 원정대 임무 수행 대기 중 (${doneCount}/${team.length})</button>`
+              ? `<button type="button" class="btn btn-royal" id="quest-wait-btn" style="width:auto;min-width:220px;" disabled>⏳ 원정대가 비밀 임무를 수행 중입니다...</button>`
               : (myCard
-                  ? `<button type="button" class="btn btn-royal" id="quest-wait-btn" style="width:auto;min-width:220px;" disabled>✔️ 제출 완료 · 대원 대기 중 (${doneCount}/${team.length})</button>`
+                  ? `<button type="button" class="btn btn-royal" id="quest-wait-btn" style="width:auto;min-width:220px;" disabled>🔒 임무 카드 제출 완료 · 전원 제출 시 공개</button>`
                   : `<div class="av-action-btns">
                       <button type="button" class="btn btn-blue" id="btn-quest-success" data-testid="btn-quest-success" style="width:auto;min-width:128px;">
                         ${renderTokenSpriteHtml("success", 28)} <span>원정 성공</span>
@@ -5561,9 +5631,7 @@
               ${room.assassinationResult
                 ? `<button type="button" class="btn btn-royal" id="btn-replay-ending-cinema" data-testid="btn-replay-ending-cinema" style="width:auto;min-height:44px;font-size:15px;">🎬 엔딩 연출</button>`
                 : ""}
-              ${isHost
-                ? `<button type="button" class="btn btn-primary" id="btn-play-again" data-testid="btn-play-again" style="width:auto;min-height:44px;font-size:15px;">🔁 다시 하기 (Round ${room.round + 1})</button>`
-                : `<button type="button" class="btn btn-royal" style="width:auto;min-height:44px;font-size:15px;" disabled>⏳ 방장 대기</button>`}
+              <button type="button" class="btn btn-primary" id="btn-play-again" data-testid="btn-play-again" style="width:auto;min-height:44px;font-size:15px;">🔁 다시 하기 (Round ${room.round + 1})</button>
               <button type="button" class="btn btn-crimson" id="btn-gameover-leave" style="width:auto;min-height:44px;font-size:15px;">나가기</button>
             </div>
           </div>
@@ -5626,7 +5694,7 @@
         b.addEventListener("click", () => renderHistoryForRound(Number(b.dataset.histRound)));
       });
       document.getElementById("btn-gameover-leave").addEventListener("click", leaveRoomClientOnly);
-      if (isHost) document.getElementById("btn-play-again").addEventListener("click", hostPlayAgain);
+      document.getElementById("btn-play-again").addEventListener("click", () => hostPlayAgain());
       if (room.assassinationResult) {
         document.getElementById("btn-replay-ending-cinema")?.addEventListener("click", () => startAssassinationEndingCinematic(room, true));
         startAssassinationEndingCinematic(room, false);
