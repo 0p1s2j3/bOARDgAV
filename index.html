@@ -56,7 +56,7 @@
       background-color: var(--bg-navy);
       background-image:
         linear-gradient(180deg, rgba(15, 23, 42, 0.85) 0%, rgba(15, 23, 42, 0.88) 100%),
-        url('./로비배경.jpg');
+        url('./images/로비배경.webp');
       background-size: cover;
       background-position: center center;
       background-attachment: fixed;
@@ -69,7 +69,7 @@
       background-color: #0B1221;
       background-image:
         radial-gradient(circle at 38% 45%, rgba(30, 58, 108, 0.24) 0%, rgba(15, 23, 42, 0.9) 55%, rgba(9, 15, 30, 0.98) 100%),
-        url('./로비배경.jpg');
+        url('./images/로비배경.webp');
       background-size: cover;
       background-position: center center;
       background-attachment: fixed;
@@ -2192,21 +2192,21 @@
     };
 
     const ROLE_CARD_IMAGES = {
-      merlin: "./카드/멀린.png",
-      percival: "./카드/퍼시벌.png",
-      loyal_servant: "./카드/충직한 신하.png",
-      assassin: "./카드/어쌔신.png",
-      morgana: "./카드/모르가나.png",
-      mordred: "./카드/모드레드.png",
-      oberon: "./카드/오베론.png",
-      minion: "./카드/모드레드 하수인.png"
+      merlin: "./images/멀린.webp",
+      percival: "./images/퍼시벌.webp",
+      loyal_servant: "./images/충직한 신하.webp",
+      assassin: "./images/어쌔신.webp",
+      morgana: "./images/모르가나.webp",
+      mordred: "./images/모드레드.webp",
+      oberon: "./images/오베론.webp",
+      minion: "./images/모드레드 하수인.webp"
     };
-    const CARD_BACK_IMAGE = "./카드/카드 뒷면.png";
-    const BOARD_IMAGE = "./진척도.png";
-    const TOKENS_IMAGE = "./토큰.png";
+    const CARD_BACK_IMAGE = "./images/카드 뒷면.webp";
+    const BOARD_IMAGE = "./images/진척도.webp";
+    const TOKENS_IMAGE = "./images/토큰.webp";
     const RULE_IMAGES = {
-      quests: "./룰1.png",
-      flow: "./룰3.png"
+      quests: "./images/룰1.webp",
+      flow: "./images/룰3.webp"
     };
 
     function assetUrl(relPath) {
@@ -5959,7 +5959,7 @@
     (async function bootstrap() {
       setTimeout(() => {
         const urls = [
-          BOARD_IMAGE, TOKENS_IMAGE, CARD_BACK_IMAGE, "./로비배경.jpg",
+          BOARD_IMAGE, TOKENS_IMAGE, CARD_BACK_IMAGE, "./images/로비배경.webp",
           RULE_IMAGES.quests, RULE_IMAGES.flow,
           ...Object.values(ROLE_CARD_IMAGES)
         ];
